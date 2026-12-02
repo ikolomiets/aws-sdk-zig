@@ -131,6 +131,42 @@ defer result.deinit();
 
 Every service defines `ServiceError` so this pattern can be used.
 
+To observe transport failures on buffered operations, configure
+`transport_failure_observer` through a service client's `initWithOptions`.
+
+```zig
+fn logTransportFailure(_: ?*anyopaque, failure: aws.http.TransportFailure) void {
+    std.log.warn(
+        "AWS transport attempt {d} failed in {s} after {d} ms: {s} ({s}) status={?d} request_id={s} reused={?}",
+        .{
+            failure.attempt,
+            @tagName(failure.phase),
+            failure.elapsed.toMilliseconds(),
+            @errorName(failure.sdk_error),
+            @errorName(failure.cause),
+            failure.status,
+            failure.aws_request_id orelse "-",
+            failure.connection_reused,
+        },
+    );
+}
+
+var client = dynamodb.Client.initWithOptions(allocator, &config, .{
+    .transport_failure_observer = .{ .on_failure = logTransportFailure },
+});
+defer client.deinit();
+```
+
+The callback runs synchronously once per failed transport attempt, before
+cleanup and any retry. Attempts start at 1, and elapsed time measures the current
+attempt using a monotonic clock. Status and AWS request ID are available when the
+transport has obtained the response headers. Copy the request ID within the
+callback if you need it afterward. Connection reuse is `null` when the SDK
+cannot determine it, such as with proxies, redirects, or overlapping requests.
+Supply optional `user_data` to correlate events with your own invocation or
+message IDs. The operation still returns its usual error and follows its
+configured retry policy.
+
 ## Development
 
 ```bash

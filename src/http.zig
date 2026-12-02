@@ -48,6 +48,8 @@ pub const RequestOptions = struct {
     /// server may omit Content-Length on responses, which would otherwise
     /// cause reads to block until the server's keep-alive timeout.
     keep_alive: bool = true,
+    /// Called synchronously on each failed buffered HTTP transport attempt.
+    transport_failure_observer: ?TransportFailureObserver = null,
 
     /// Return options with only max_attempts set; all other fields use client defaults.
     pub fn withMaxAttempts(n: u32) RequestOptions {
@@ -183,6 +185,28 @@ pub const RequestError = error{
     OutOfMemory,
 };
 
+pub const TransportFailureObserver = struct {
+    on_failure: *const fn (user_data: ?*anyopaque, failure: TransportFailure) void,
+    user_data: ?*anyopaque = null,
+};
+
+pub const TransportFailure = struct {
+    pub const Phase = enum { connect, send, receive_headers, receive_body };
+
+    phase: Phase,
+    sdk_error: RequestError,
+    cause: anyerror,
+    /// One-based attempt number, including any earlier HTTP response retries.
+    attempt: u32 = 1,
+    /// Time since the start of this attempt, measured with a monotonic clock.
+    elapsed: std.Io.Duration = .zero,
+    status: ?u16 = null,
+    /// Borrowed for the duration of the callback.
+    aws_request_id: ?[]const u8 = null,
+    /// True for a pooled connection, false for a new one, or null when unknown.
+    connection_reused: ?bool = null,
+};
+
 pub const Interceptor = struct {
     pre_send: ?*const fn (user_data: ?*anyopaque, request: *const Request) void = null,
     post_receive: ?*const fn (user_data: ?*anyopaque, response: *const Response) RequestError!void = null,
@@ -234,8 +258,51 @@ pub const HttpClient = struct {
     default_max_attempts: u32 = 3,
     default_base_delay_ms: u32 = 1_000,
     log_response_bodies: bool = false,
+    pool_activity: PoolActivity = .{},
 
     const Self = @This();
+
+    // Track overlap without serializing HTTP operations. An idle pool snapshot
+    // predicts std.http's selection only if no other request can alter the pool
+    // while the connection is acquired.
+    const PoolActivity = struct {
+        mutex: std.Io.Mutex = .init,
+        active: usize = 0,
+        generation: usize = 0,
+
+        fn begin(self: *PoolActivity, io: std.Io) ?usize {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.active += 1;
+            self.generation +%= 1;
+            return if (self.active == 1) self.generation else null;
+        }
+
+        fn end(self: *PoolActivity, io: std.Io) void {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.active -= 1;
+        }
+
+        fn isExclusive(self: *PoolActivity, io: std.Io, generation: usize) bool {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            return self.generation == generation;
+        }
+    };
+
+    const AttemptObserver = struct {
+        observer: TransportFailureObserver,
+        started_at: std.Io.Timestamp,
+        attempt: u32,
+
+        fn report(self: AttemptObserver, io: std.Io, failure: TransportFailure) void {
+            var event = failure;
+            event.attempt = self.attempt;
+            event.elapsed = self.started_at.untilNow(io, .awake);
+            self.observer.on_failure(self.observer.user_data, event);
+        }
+    };
 
     pub const HttpClientOptions = struct {
         retry_mode: config_mod.RetryMode = .standard,
@@ -383,7 +450,7 @@ pub const HttpClient = struct {
             invocation_id,
         });
         while (backoff.attempt < max_attempts) {
-            const result = self.doRequest(request, options, &invocation_id);
+            const result = self.doRequest(request, options, &invocation_id, backoff.attempt + 1);
 
             if (result) |response| {
                 const disposition = classifyResponse(&response);
@@ -592,6 +659,9 @@ pub const HttpClient = struct {
         errdefer self.allocator.destroy(inner);
         inner.allocator = self.allocator;
 
+        _ = self.pool_activity.begin(self.io);
+        errdefer self.pool_activity.end(self.io);
+        inner.pool_activity = &self.pool_activity;
         inner.http_request = self.inner.request(request.method.toStd(), request.getUri(), .{
             .extra_headers = extra_headers_list.items,
             .keep_alive = options.keep_alive,
@@ -634,7 +704,14 @@ pub const HttpClient = struct {
         request: *const Request,
         options: RequestOptions,
         invocation_id: []const u8,
+        attempt: u32,
     ) RequestError!Response {
+        const observer: ?AttemptObserver = if (options.transport_failure_observer) |hook| .{
+            .observer = hook,
+            .started_at = std.Io.Clock.awake.now(self.io),
+            .attempt = attempt,
+        } else null;
+
         var extra_headers_list = self.buildExtraHeaders(request, invocation_id) orelse
             return error.OutOfMemory;
         defer extra_headers_list.deinit(self.allocator);
@@ -699,16 +776,57 @@ pub const HttpClient = struct {
             if (ic.pre_send) |hook| hook(ic.user_data, request);
         }
 
-        var req = self.inner.request(request.method.toStd(), request.getUri(), .{
+        const generation = self.pool_activity.begin(self.io);
+        defer self.pool_activity.end(self.io);
+        const expected_reuse = if (observer != null and generation != null)
+            self.hasIdleDirectConnection(request)
+        else
+            null;
+
+        const request_options: std.http.Client.RequestOptions = .{
             .extra_headers = extra_headers_list.items,
             .keep_alive = options.keep_alive,
-        }) catch return error.ConnectionFailed;
+        };
+        var req = self.inner.request(request.method.toStd(), request.getUri(), request_options) catch |err| {
+            if (observer) |hook| hook.report(self.io, .{
+                .phase = .connect,
+                .sdk_error = error.ConnectionFailed,
+                .cause = err,
+            });
+            return error.ConnectionFailed;
+        };
         defer req.deinit();
 
-        sendBody(&req, request) catch return error.RequestFailed;
+        const connection_reused = if (expected_reuse != null and
+            self.pool_activity.isExclusive(self.io, generation.?))
+            expected_reuse
+        else
+            null;
+
+        sendBody(&req, request) catch |err| {
+            if (observer) |hook| hook.report(self.io, .{
+                .phase = .send,
+                .sdk_error = error.RequestFailed,
+                .cause = sendFailureCause(&req, err),
+                .connection_reused = connection_reused,
+            });
+            return error.RequestFailed;
+        };
 
         var redirect_buf: [8192]u8 = undefined;
-        var response = req.receiveHead(&redirect_buf) catch return error.RequestFailed;
+        var response = req.receiveHead(&redirect_buf) catch |err| {
+            if (observer) |hook| hook.report(self.io, .{
+                .phase = .receive_headers,
+                .sdk_error = error.RequestFailed,
+                .cause = receiveHeadFailureCause(&req, err),
+                .connection_reused = if (req.connection != null and
+                    req.redirect_behavior == request_options.redirect_behavior)
+                    connection_reused
+                else
+                    null,
+            });
+            return error.RequestFailed;
+        };
 
         var resp_headers = try self.parseResponseHeaders(&response);
         errdefer freeResponseHeaders(self.allocator, &resp_headers);
@@ -731,7 +849,21 @@ pub const HttpClient = struct {
                 self.allocator,
                 std.Io.Limit.limited(options.max_response_size),
             ) catch |err| {
-                return if (err == error.StreamTooLong) error.ResponseTooLarge else error.RequestFailed;
+                const sdk_error = if (err == error.StreamTooLong) error.ResponseTooLarge else error.RequestFailed;
+                if (observer) |hook| hook.report(self.io, .{
+                    .phase = .receive_body,
+                    .sdk_error = sdk_error,
+                    .cause = receiveBodyFailureCause(&response, &decompress, err),
+                    .status = @backingInt(response.head.status),
+                    .aws_request_id = resp_headers.get("x-amzn-requestid") orelse
+                        resp_headers.get("x-amz-request-id") orelse
+                        resp_headers.get("x-amzn-request-id"),
+                    .connection_reused = if (req.redirect_behavior == request_options.redirect_behavior)
+                        connection_reused
+                    else
+                        null,
+                });
+                return sdk_error;
             };
         errdefer self.allocator.free(body);
 
@@ -749,6 +881,61 @@ pub const HttpClient = struct {
         }
 
         return final_response;
+    }
+
+    fn hasIdleDirectConnection(self: *Self, request: *const Request) ?bool {
+        const proxy = if (request.tls) self.inner.https_proxy else self.inner.http_proxy;
+        if (proxy != null) return null;
+
+        var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+        const host = std.Io.net.HostName.fromUri(request.getUri(), &host_buffer) catch return null;
+        const protocol: std.http.Client.Protocol = if (request.tls) .tls else .plain;
+        const port = request.port orelse @as(u16, if (request.tls) 443 else 80);
+        const pool = &self.inner.connection_pool;
+        pool.mutex.lockUncancelable(self.io);
+        defer pool.mutex.unlock(self.io);
+        if (pool.used.first != null) return null;
+        var next = pool.free.last;
+        while (next) |node| : (next = node.prev) {
+            const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            if (connection.protocol == protocol and connection.port == port and connection.host().eql(host))
+                return true;
+        }
+        return false;
+    }
+
+    fn sendFailureCause(req: *const std.http.Client.Request, err: anyerror) anyerror {
+        const connection = req.connection orelse return err;
+        return connection.stream_writer.err orelse err;
+    }
+
+    fn receiveHeadFailureCause(req: *const std.http.Client.Request, err: anyerror) anyerror {
+        return switch (err) {
+            error.ReadFailed => if (req.connection) |connection|
+                connection.getReadError() orelse err
+            else
+                err,
+            error.WriteFailed => sendFailureCause(req, err),
+            else => err,
+        };
+    }
+
+    fn receiveBodyFailureCause(
+        response: *const std.http.Client.Response,
+        decompress: *const std.http.Decompress,
+        err: anyerror,
+    ) anyerror {
+        if (err != error.ReadFailed) return err;
+        if (response.bodyErr()) |cause| return cause;
+        const decode_error: ?anyerror = switch (response.head.content_encoding) {
+            .gzip, .deflate => decompress.flate.err,
+            .zstd => decompress.zstd.err,
+            else => null,
+        };
+        if (decode_error) |cause| {
+            if (cause != error.ReadFailed) return cause;
+        }
+        return receiveHeadFailureCause(response.request, err);
     }
 
     /// Build extra headers from request, filtering out host (set by std.http.Client).
@@ -1043,6 +1230,7 @@ pub const StreamingBody = struct {
 
     const Inner = struct {
         http_request: std.http.Client.Request,
+        pool_activity: *HttpClient.PoolActivity,
         body_reader: *std.Io.Reader,
         transfer_buf: [8192]u8,
         decompress: std.http.Decompress,
@@ -1128,6 +1316,7 @@ pub const StreamingBody = struct {
 
     pub fn deinit(self: *StreamingBody) void {
         self.inner.http_request.deinit();
+        self.inner.pool_activity.end(self.io);
         self.inner.allocator.destroy(self.inner);
     }
 };
@@ -1226,6 +1415,8 @@ const TestServer = struct {
     address: std.Io.net.IpAddress,
     responses: []const []const u8,
     thread: ?std.Thread = null,
+    requests_per_connection: usize = 1,
+    accepted_connections: usize = 0,
 
     const Self = @This();
 
@@ -1245,36 +1436,103 @@ const TestServer = struct {
 
     pub fn deinit(self: *Self) void {
         self.server.deinit(std.testing.io);
+        self.join();
+    }
+
+    fn join(self: *Self) void {
         if (self.thread) |thread| thread.join();
+        self.thread = null;
     }
 
     fn run(self: *Self) void {
-        var idx: usize = 0;
-        while (idx < self.responses.len) : (idx += 1) {
+        var remaining = self.responses;
+        while (remaining.len != 0) {
             var stream = self.server.accept(std.testing.io) catch return;
-            handleConnection(&stream, self.responses[idx]);
+            self.accepted_connections += 1;
+            const count = @min(remaining.len, self.requests_per_connection);
+            handleConnection(&stream, remaining[0..count]);
+            remaining = remaining[count..];
         }
     }
 
-    fn handleConnection(stream: *std.Io.net.Stream, response_bytes: []const u8) void {
+    fn handleConnection(stream: *std.Io.net.Stream, responses: []const []const u8) void {
         defer stream.close(std.testing.io);
-        readRequest(stream);
-        var write_buf: [4096]u8 = undefined;
-        var w = stream.writer(std.testing.io, &write_buf);
-        w.interface.writeAll(response_bytes) catch return;
-        w.interface.flush() catch {};
+        var read_buf: [16 * 1024]u8 = undefined;
+        var r = stream.reader(std.testing.io, &read_buf);
+        for (responses) |response| {
+            readRequest(&r.interface) catch return;
+            var write_buf: [4096]u8 = undefined;
+            var w = stream.writer(std.testing.io, &write_buf);
+            w.interface.writeAll(response) catch return;
+            w.interface.flush() catch return;
+        }
     }
 
     // Consume the request head one line at a time. takeDelimiterInclusive
     // stops as soon as the delimiter is found, unlike readSliceShort which
     // blocks until its buffer is full.
-    fn readRequest(stream: *std.Io.net.Stream) void {
-        var read_buf: [16 * 1024]u8 = undefined;
-        var r = stream.reader(std.testing.io, &read_buf);
+    fn readRequest(reader: *std.Io.Reader) !void {
         while (true) {
-            const line = r.interface.takeDelimiterInclusive('\n') catch return;
+            const line = try reader.takeDelimiterInclusive('\n');
             if (std.mem.eql(u8, line, "\r\n")) return;
         }
+    }
+
+    fn request(self: *const Self) Request {
+        var req = Request.init("127.0.0.1");
+        req.method = .GET;
+        req.port = self.address.getPort();
+        req.tls = false;
+        return req;
+    }
+};
+
+const RecordedFailures = struct {
+    events: [3]TransportFailure = undefined,
+    request_ids: [3][32]u8 = undefined,
+    count: usize = 0,
+
+    fn observer(self: *RecordedFailures) TransportFailureObserver {
+        return .{ .on_failure = record, .user_data = self };
+    }
+
+    fn record(user_data: ?*anyopaque, failure: TransportFailure) void {
+        const self: *RecordedFailures = @ptrCast(@alignCast(user_data.?));
+        const index = self.count;
+        self.count += 1;
+        if (index >= self.events.len) return;
+        self.events[index] = failure;
+        if (failure.aws_request_id) |id| {
+            const copy = &self.request_ids[index];
+            std.debug.assert(id.len <= copy.len);
+            @memcpy(copy[0..id.len], id);
+            self.events[index].aws_request_id = copy[0..id.len];
+        }
+    }
+};
+
+const FailureIo = struct {
+    fn refused(
+        _: ?*anyopaque,
+        _: *const std.Io.net.IpAddress,
+        _: std.Io.net.IpAddress.ConnectOptions,
+    ) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+        return error.ConnectionRefused;
+    }
+
+    fn connect(
+        _: ?*anyopaque,
+        address: *const std.Io.net.IpAddress,
+        _: std.Io.net.IpAddress.ConnectOptions,
+    ) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+        return .{ .handle = 0, .address = address.* };
+    }
+
+    fn close(_: ?*anyopaque, _: []const std.Io.net.Socket) void {}
+
+    fn failWrite(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        if (operation == .net_write) return .{ .net_write = error.ConnectionResetByPeer };
+        return std.testing.io.vtable.operate(userdata, operation);
     }
 };
 
@@ -1749,6 +2007,210 @@ test "HttpClient interceptors empty slice is no-op" {
     defer response.deinit();
 
     try std.testing.expectEqual(@as(u16, 200), response.status);
+}
+
+test "transport observer preserves deterministic connect and send causes" {
+    const cases = .{
+        .{ FailureIo.refused, TransportFailure.Phase.connect, error.ConnectionFailed, error.ConnectionRefused, null },
+        .{ FailureIo.connect, TransportFailure.Phase.send, error.RequestFailed, error.ConnectionResetByPeer, false },
+    };
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    var request = Request.init("127.0.0.1");
+    defer request.deinit(std.testing.allocator);
+    request.method = .GET;
+    request.tls = false;
+
+    inline for (cases) |case| {
+        var vtable = std.testing.io.vtable.*;
+        vtable.netConnectIp = case[0];
+        vtable.netClose = FailureIo.close;
+        vtable.operate = FailureIo.failWrite;
+        const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+        var recorded: RecordedFailures = .{};
+        var client = try HttpClient.init(std.testing.allocator, io, &env_map, .{ .request_options = .{
+            .max_attempts = 1,
+            .transport_failure_observer = recorded.observer(),
+        } });
+        defer client.deinit();
+
+        try std.testing.expectError(case[2], client.sendRequest(&request));
+        try std.testing.expectEqual(1, recorded.count);
+        const event = recorded.events[0];
+        try std.testing.expectEqual(case[1], event.phase);
+        try std.testing.expectEqual(@as(RequestError, case[2]), event.sdk_error);
+        try std.testing.expectEqual(@as(anyerror, case[3]), event.cause);
+        try std.testing.expectEqual(@as(?bool, case[4]), event.connection_reused);
+        try std.testing.expectEqual(1, event.attempt);
+        try std.testing.expect(event.elapsed.nanoseconds >= 0);
+        try std.testing.expectEqual(null, event.status);
+        try std.testing.expectEqual(null, event.aws_request_id);
+    }
+}
+
+test "transport observer distinguishes header disconnect and incomplete body across retries" {
+    var server = try TestServer.init(&.{
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "",
+        "HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n" ++
+            "X-Amzn-RequestId: request-123\r\nConnection: close\r\n\r\n5\r\nabc",
+    });
+    defer server.deinit();
+    try server.start();
+    var request = server.request();
+    defer request.deinit(std.testing.allocator);
+
+    var recorded: RecordedFailures = .{};
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    var client = try HttpClient.init(std.testing.allocator, std.testing.io, &env_map, .{});
+    defer client.deinit();
+    var hooks: HookState = .{};
+    client.interceptors = &.{.{
+        .pre_send = testPreSend,
+        .post_receive = testPostReceive,
+        .user_data = &hooks,
+    }};
+
+    try std.testing.expectError(error.RequestFailed, client.sendRequestWithOptions(&request, .{
+        .max_attempts = 3,
+        .base_delay_ms = 0,
+        .transport_failure_observer = recorded.observer(),
+    }));
+    try std.testing.expectEqual(2, recorded.count);
+    try std.testing.expectEqual(3, hooks.pre_count);
+    try std.testing.expectEqual(1, hooks.post_count);
+    try std.testing.expectEqual(503, hooks.statuses[0]);
+    const headers = recorded.events[0];
+    try std.testing.expectEqual(.receive_headers, headers.phase);
+    try std.testing.expectEqual(error.RequestFailed, headers.sdk_error);
+    try std.testing.expectEqual(error.HttpConnectionClosing, headers.cause);
+    try std.testing.expectEqual(2, headers.attempt);
+    try std.testing.expectEqual(null, headers.status);
+    try std.testing.expectEqual(null, headers.aws_request_id);
+    const body = recorded.events[1];
+    try std.testing.expectEqual(.receive_body, body.phase);
+    try std.testing.expectEqual(error.RequestFailed, body.sdk_error);
+    try std.testing.expectEqual(error.HttpChunkTruncated, body.cause);
+    try std.testing.expectEqual(3, body.attempt);
+    try std.testing.expectEqual(403, body.status);
+    try std.testing.expectEqualStrings("request-123", body.aws_request_id.?);
+}
+
+test "transport observer reports the response size limit without retrying" {
+    var server = try TestServer.init(&.{
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Amz-Request-Id: size-limit\r\n" ++
+            "Connection: close\r\n\r\nhello",
+    });
+    defer server.deinit();
+    try server.start();
+    var request = server.request();
+    defer request.deinit(std.testing.allocator);
+
+    var recorded: RecordedFailures = .{};
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    var client = try HttpClient.init(std.testing.allocator, std.testing.io, &env_map, .{});
+    defer client.deinit();
+
+    try std.testing.expectError(error.ResponseTooLarge, client.sendRequestWithOptions(&request, .{
+        .max_attempts = 2,
+        .base_delay_ms = 0,
+        .max_response_size = 4,
+        .transport_failure_observer = recorded.observer(),
+    }));
+    try std.testing.expectEqual(1, recorded.count);
+    const body = recorded.events[0];
+    try std.testing.expectEqual(.receive_body, body.phase);
+    try std.testing.expectEqual(error.ResponseTooLarge, body.sdk_error);
+    try std.testing.expectEqual(error.StreamTooLong, body.cause);
+    try std.testing.expectEqual(200, body.status);
+    try std.testing.expectEqualStrings("size-limit", body.aws_request_id.?);
+}
+
+test "transport observer distinguishes pooled and fresh sockets" {
+    var server = try TestServer.init(&.{
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        "",
+        "",
+    });
+    defer server.deinit();
+    server.requests_per_connection = 2;
+    try server.start();
+    var request = server.request();
+    defer request.deinit(std.testing.allocator);
+
+    var recorded: RecordedFailures = .{};
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    var client = try HttpClient.init(std.testing.allocator, std.testing.io, &env_map, .{});
+    defer client.deinit();
+    const options: RequestOptions = .{ .max_attempts = 1, .transport_failure_observer = recorded.observer() };
+
+    var response = try client.sendRequestWithOptions(&request, options);
+    defer response.deinit();
+    try std.testing.expectEqual(200, response.status);
+    try std.testing.expectEqual(0, recorded.count);
+    try std.testing.expectError(error.RequestFailed, client.sendRequestWithOptions(&request, options));
+    try std.testing.expectError(error.RequestFailed, client.sendRequestWithOptions(&request, options));
+    server.join();
+    try std.testing.expectEqual(2, server.accepted_connections);
+    try std.testing.expectEqual(2, recorded.count);
+    try std.testing.expectEqual(true, recorded.events[0].connection_reused);
+    try std.testing.expectEqual(false, recorded.events[1].connection_reused);
+}
+
+test "transport observer leaves connection provenance unknown after a redirect" {
+    var server = try TestServer.init(&.{
+        "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "",
+    });
+    defer server.deinit();
+    try server.start();
+    var request = server.request();
+    defer request.deinit(std.testing.allocator);
+
+    var recorded: RecordedFailures = .{};
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    var client = try HttpClient.init(std.testing.allocator, std.testing.io, &env_map, .{});
+    defer client.deinit();
+    try std.testing.expectError(error.RequestFailed, client.sendRequestWithOptions(&request, .{
+        .max_attempts = 1,
+        .transport_failure_observer = recorded.observer(),
+    }));
+    server.join();
+    try std.testing.expectEqual(2, server.accepted_connections);
+    try std.testing.expectEqual(1, recorded.count);
+    try std.testing.expectEqual(.receive_headers, recorded.events[0].phase);
+    try std.testing.expectEqual(null, recorded.events[0].connection_reused);
+}
+
+test "transport observer leaves connection provenance unknown with an open streaming request" {
+    var server = try TestServer.init(&.{
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "",
+    });
+    defer server.deinit();
+    try server.start();
+    var request = server.request();
+    defer request.deinit(std.testing.allocator);
+
+    var recorded: RecordedFailures = .{};
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    var client = try HttpClient.init(std.testing.allocator, std.testing.io, &env_map, .{});
+    defer client.deinit();
+    var streaming = try client.sendStreamingRequest(&request);
+    defer streaming.deinit();
+
+    try std.testing.expectError(error.RequestFailed, client.sendRequestWithOptions(&request, .{
+        .max_attempts = 1,
+        .transport_failure_observer = recorded.observer(),
+    }));
+    try std.testing.expectEqual(1, recorded.count);
+    try std.testing.expectEqual(.receive_headers, recorded.events[0].phase);
+    try std.testing.expectEqual(null, recorded.events[0].connection_reused);
 }
 
 test "PUT response body is read" {

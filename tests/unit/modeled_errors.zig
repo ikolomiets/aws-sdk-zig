@@ -20,14 +20,18 @@ const TestServer = struct {
     thread: ?std.Thread = null,
 
     fn init(comptime body: []const u8) !TestServer {
+        return initRaw(std.fmt.comptimePrint(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {d}\r\n" ++
+                "Connection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        ));
+    }
+
+    fn initRaw(response: []const u8) !TestServer {
         const loopback = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
         return .{
             .server = try loopback.listen(std.testing.io, .{ .reuse_address = true }),
-            .response = std.fmt.comptimePrint(
-                "HTTP/1.1 400 Bad Request\r\nContent-Length: {d}\r\n" ++
-                    "Connection: close\r\n\r\n{s}",
-                .{ body.len, body },
-            ),
+            .response = response,
         };
     }
 
@@ -213,10 +217,15 @@ test "a valid error retains modeled map data" {
     var endpoint_buffer: [64]u8 = undefined;
     var config = try makeConfig(&env_map, try server.endpoint(&endpoint_buffer));
     defer config.http_client.deinit();
+    var event: ?aws.http.TransportFailure = null;
     var client = dynamodb.Client.initWithOptions(
         std.testing.allocator,
         &config,
-        .{ .max_attempts = 1, .keep_alive = false },
+        .{
+            .max_attempts = 1,
+            .keep_alive = false,
+            .transport_failure_observer = .{ .on_failure = recordTransportFailure, .user_data = &event },
+        },
     );
     defer client.deinit();
 
@@ -227,6 +236,7 @@ test "a valid error retains modeled map data" {
         .{ .diagnostic = &diagnostic },
     ));
     defer diagnostic.deinit();
+    try std.testing.expect(event == null);
     switch (diagnostic.kind) {
         .conditional_check_failed_exception => |value| {
             try std.testing.expectEqualStrings("condition failed", value.message);
@@ -237,6 +247,42 @@ test "a valid error retains modeled map data" {
         },
         else => return error.ExpectedConditionalCheckFailedException,
     }
+}
+
+fn recordTransportFailure(user_data: ?*anyopaque, failure: aws.http.TransportFailure) void {
+    const event: *?aws.http.TransportFailure = @ptrCast(@alignCast(user_data.?));
+    var retained = failure;
+    retained.aws_request_id = null;
+    event.* = retained;
+}
+
+test "DynamoDB Query forwards transport failures through client options" {
+    var server = try TestServer.initRaw("");
+    defer server.deinit();
+    try server.start();
+
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    var endpoint_buffer: [64]u8 = undefined;
+    var config = try makeConfig(&env_map, try server.endpoint(&endpoint_buffer));
+    defer config.http_client.deinit();
+    var event: ?aws.http.TransportFailure = null;
+    var client = dynamodb.Client.initWithOptions(std.testing.allocator, &config, .{
+        .max_attempts = 1,
+        .transport_failure_observer = .{ .on_failure = recordTransportFailure, .user_data = &event },
+    });
+    defer client.deinit();
+
+    try std.testing.expectError(error.RequestFailed, client.query(
+        std.testing.allocator,
+        .{ .table_name = "review-table" },
+        .{},
+    ));
+    const failure = event orelse return error.MissingTransportFailure;
+    try std.testing.expectEqual(.receive_headers, failure.phase);
+    try std.testing.expectEqual(error.RequestFailed, failure.sdk_error);
+    try std.testing.expectEqual(error.HttpConnectionClosing, failure.cause);
+    try std.testing.expectEqual(1, failure.attempt);
 }
 
 fn expectClientDiagnostic(
